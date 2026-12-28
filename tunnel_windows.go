@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -23,6 +24,8 @@ import (
 const (
 	cfAPI   = "https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
 	cfAsset = "cloudflared-windows-amd64.exe"
+
+	linkTimeout = 45 * time.Second
 )
 
 var linkRe = regexp.MustCompile(`https://[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com`)
@@ -36,14 +39,52 @@ func dataDir() (string, error) {
 	return d, os.MkdirAll(d, 0o700)
 }
 
-// getCloudflared downloads Cloudflare's own tunnel program from its GitHub releases
-// on first run and checks it against the SHA-256 that GitHub publishes for it.
+var cfChecked bool // only used by the tunnel goroutine
+
+// getCloudflared returns Cloudflare's own tunnel program. Once per start it compares the saved
+// copy with the SHA-256 GitHub publishes for the latest release, and downloads it again if they
+// differ, so a damaged, changed or outdated copy is replaced. If GitHub can't be reached, a
+// saved copy is still used.
 func getCloudflared(dir string, status func(string)) (string, error) {
 	p := filepath.Join(dir, "cloudflared.exe")
-	if _, err := os.Stat(p); err == nil {
+	_, err := os.Stat(p)
+	have := err == nil
+	if have && cfChecked {
 		return p, nil
 	}
-	status("First run: downloading Cloudflare's link tool (about 55 MB)...")
+	hc := &http.Client{Timeout: 10 * time.Minute}
+	if have {
+		hc.Timeout = 15 * time.Second
+	}
+	url, want, err := latestCloudflared(hc)
+	if err != nil {
+		if have {
+			return p, nil
+		}
+		return "", err
+	}
+	if have && strings.EqualFold(fileSHA256(p), want) {
+		cfChecked = true
+		return p, nil
+	}
+	status("Downloading Cloudflare's link tool (about 55 MB)...")
+	hc.Timeout = 10 * time.Minute
+	if err := download(hc, url, want, p); err != nil {
+		return "", err
+	}
+	cfChecked = true
+	return p, nil
+}
+
+func latestCloudflared(hc *http.Client) (url, sum string, err error) {
+	r, err := hc.Get(cfAPI)
+	if err != nil {
+		return "", "", err
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		return "", "", fmt.Errorf("GitHub said: %s", r.Status)
+	}
 	var rel struct {
 		Assets []struct {
 			Name   string `json:"name"`
@@ -51,60 +92,73 @@ func getCloudflared(dir string, status func(string)) (string, error) {
 			Digest string `json:"digest"`
 		} `json:"assets"`
 	}
-	hc := &http.Client{Timeout: 10 * time.Minute}
-	r, err := hc.Get(cfAPI)
-	if err != nil {
-		return "", err
-	}
-	err = json.NewDecoder(r.Body).Decode(&rel)
-	r.Body.Close()
-	if err != nil {
-		return "", err
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&rel); err != nil {
+		return "", "", err
 	}
 	for _, a := range rel.Assets {
 		if a.Name != cfAsset {
 			continue
 		}
 		want, ok := strings.CutPrefix(a.Digest, "sha256:")
-		if !ok || !strings.HasPrefix(a.URL, "https://github.com/cloudflare/cloudflared/") {
-			return "", errors.New("GitHub gave no checksum for cloudflared")
+		if !ok || len(want) != 64 || !strings.HasPrefix(a.URL, "https://github.com/cloudflare/cloudflared/") {
+			return "", "", errors.New("GitHub gave no checksum for cloudflared")
 		}
-		r, err := hc.Get(a.URL)
-		if err != nil {
-			return "", err
-		}
-		defer r.Body.Close()
-		if r.StatusCode != 200 {
-			return "", fmt.Errorf("download failed: %s", r.Status)
-		}
-		tmp := p + ".part"
-		f, err := os.Create(tmp)
-		if err != nil {
-			return "", err
-		}
-		h := sha256.New()
-		_, err = io.Copy(io.MultiWriter(f, h), r.Body)
-		if e := f.Close(); err == nil {
-			err = e
-		}
-		if err == nil && !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), want) {
-			err = errors.New("downloaded file did not match its checksum")
-		}
-		if err != nil {
-			os.Remove(tmp)
-			return "", err
-		}
-		return p, os.Rename(tmp, p)
+		return a.URL, want, nil
 	}
-	return "", errors.New("cloudflared for Windows was not in the latest release")
+	return "", "", errors.New("cloudflared for Windows was not in the latest release")
+}
+
+func fileSHA256(p string) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// download saves url as p only if its SHA-256 is want.
+func download(hc *http.Client, url, want, p string) error {
+	r, err := hc.Get(url)
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		return fmt.Errorf("download failed: %s", r.Status)
+	}
+	tmp := p + ".part"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(f, h), io.LimitReader(r.Body, 300<<20))
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err == nil && !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), want) {
+		err = errors.New("downloaded file did not match its checksum")
+	}
+	if err == nil {
+		err = os.Rename(tmp, p)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 // runTunnel keeps a tunnel open until ctx ends. onLink gets the base address, or "" when it drops.
 func runTunnel(ctx context.Context, port int, status, onLink func(string)) {
 	wait := 5 * time.Second
-	for ctx.Err() == nil {
+	for try := 0; ctx.Err() == nil; try++ {
 		began := time.Now()
-		err := tunnelOnce(ctx, port, status, onLink)
+		err := tunnelOnce(ctx, port, try, status, onLink)
 		onLink("")
 		if ctx.Err() != nil {
 			return
@@ -121,7 +175,7 @@ func runTunnel(ctx context.Context, port int, status, onLink func(string)) {
 	}
 }
 
-func tunnelOnce(ctx context.Context, port int, status, onLink func(string)) error {
+func tunnelOnce(ctx context.Context, port, try int, status, onLink func(string)) error {
 	dir, err := dataDir()
 	if err != nil {
 		return err
@@ -136,8 +190,14 @@ func tunnelOnce(ctx context.Context, port int, status, onLink func(string)) erro
 		return err
 	}
 	status("Making your link...")
+	proto := "auto"
+	if try%2 == 1 { // some networks block the usual way, so every other try uses plain HTTPS-style traffic
+		proto = "http2"
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "tunnel", "--config", cfg, "--no-autoupdate",
-		"--url", fmt.Sprintf("http://127.0.0.1:%d", port))
+		"--protocol", proto, "--url", fmt.Sprintf("http://127.0.0.1:%d", port))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	out, err := cmd.StderrPipe()
 	if err != nil {
@@ -147,7 +207,16 @@ func tunnelOnce(ctx context.Context, port int, status, onLink func(string)) erro
 		return err
 	}
 	tieToUs(cmd.Process.Pid)
-	link, last, up := "", "", false
+	link, last := "", ""
+	var up, gaveUp atomic.Bool
+	// If no link comes, stop this try so runTunnel starts a new one instead of waiting forever.
+	watchdog := time.AfterFunc(linkTimeout, func() {
+		if !up.Load() {
+			gaveUp.Store(true)
+			cancel()
+		}
+	})
+	defer watchdog.Stop()
 	sc := bufio.NewScanner(out)
 	sc.Buffer(nil, 1<<20)
 	for sc.Scan() {
@@ -158,12 +227,15 @@ func tunnelOnce(ctx context.Context, port int, status, onLink func(string)) erro
 		if strings.Contains(line, " ERR ") {
 			last = line
 		}
-		if link != "" && !up && strings.Contains(line, "Registered tunnel connection") {
-			up = true
+		if link != "" && !up.Load() && strings.Contains(line, "Registered tunnel connection") {
+			up.Store(true)
 			onLink(link)
 		}
 	}
 	err = cmd.Wait()
+	if gaveUp.Load() {
+		return errors.New("no link came back in time")
+	}
 	if last != "" {
 		if len(last) > 140 {
 			last = last[:140]

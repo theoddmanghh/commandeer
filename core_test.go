@@ -91,3 +91,81 @@ func TestHTTP(t *testing.T) {
 		t.Error(b)
 	}
 }
+
+func TestLockedDown(t *testing.T) {
+	s := httptest.NewServer(newServer(handler(func() string { return "secret" }, fake{}, func(string) {})).Handler)
+	defer s.Close()
+	for _, p := range []string{"/", "/mcp", "//mcp", "/secret", "/Secret/mcp", "/secret/mcp/x", "/secre/mcp", "/x/../secre/mcp"} {
+		r, err := http.Post(s.URL+p, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != 404 {
+			t.Error(p, r.StatusCode)
+		}
+	}
+	r, err := http.Get(s.URL + "/secret/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode != 405 {
+		t.Error("GET", r.StatusCode)
+	}
+	r, err = http.Post(s.URL+"/secret/mcp", "application/json", strings.NewReader(strings.Repeat("x", 2<<20)))
+	if err == nil {
+		r.Body.Close()
+		if r.StatusCode != 413 {
+			t.Error("oversized", r.StatusCode)
+		}
+	}
+	if len(tools()) != 5 {
+		t.Error("a tool was added or removed: check it is safe, then update this test")
+	}
+}
+
+func TestPairMessage(t *testing.T) {
+	m := pairMessage("https://a-b.trycloudflare.com/secret/mcp")
+	if !strings.Contains(m, "\nhttps://a-b.trycloudflare.com/secret/mcp\n") {
+		t.Error("the link must be on its own line")
+	}
+	for _, x := range tools() {
+		if !strings.Contains(m, "- "+x["name"].(string)+" ") {
+			t.Error("not explained:", x["name"])
+		}
+	}
+}
+
+func TestSetup(t *testing.T) {
+	three := func() []Mon {
+		return []Mon{{R: Rect{1920, 0, 3840, 1080}}, {Main: true, R: Rect{0, 0, 1920, 1080}}, {R: Rect{3840, 0, 5760, 1080}}}
+	}
+	ms := applySetup(three(), defaultMonitors, nil)
+	if len(ms) != 2 || ms[0].Name != "left" || ms[1].Name != "right" || ms[1].R.L != 1920 {
+		t.Fatal("default must be the two leftmost, left and right", ms)
+	}
+	names, err := checkSetup(3, []string{"Gaming!", "", "left"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms = applySetup(three(), 3, names)
+	for want, idx := range map[string]int{"gaming": 0, "Gaming monitor": 0, "1": 0, "middle": 1, "left": 2, "right": 2, "main": 0} {
+		if i, err := findMon(ms, want); err != nil || i != idx {
+			t.Errorf("%s -> %d %v", want, i, err)
+		}
+	}
+	if len(applySetup(three()[:1], 4, names)) != 1 {
+		t.Error("fewer connected than set up must still work")
+	}
+	for _, bad := range [][]string{{"tv", "TV"}, {"both"}, {"2"}, {"monitor 2"}, {strings.Repeat("a", 25)}} {
+		if _, err := checkSetup(2, bad); err == nil {
+			t.Error("must be refused:", bad)
+		}
+	}
+	for _, n := range []int{-1, 0, 1, 7} {
+		if _, err := checkSetup(n, nil); err == nil {
+			t.Error("count must be refused:", n)
+		}
+	}
+}

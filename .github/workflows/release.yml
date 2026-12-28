@@ -1,0 +1,31 @@
+# Pushing a tag such as v1.0.0 tests and builds the app on GitHub and publishes the release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the tag matches version.go
+        run: grep -qF "version = \"${GITHUB_REF_NAME#v}\"" version.go
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build -trimpath -ldflags "-H windowsgui" -o Commandeer.exe .
+      - run: sha256sum Commandeer.exe | tee SHA256.txt
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Commandeer.exe SHA256.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "Commandeer ${GITHUB_REF_NAME#v}" --notes-file "release-notes/$GITHUB_REF_NAME.md"

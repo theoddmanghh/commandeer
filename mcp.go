@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Controller is everything Claude is allowed to do. Nothing else is reachable.
@@ -37,7 +38,7 @@ func tools() []M {
 	return []M{
 		tool("list_monitors", "List monitors", "List the connected monitors and say which one is black, if any.", M{}, nil, true),
 		tool("turn_monitor_off", "Turn monitor off", "Cover a monitor with solid black. Unless the user has allowed blacking out every monitor in the app's settings, one always stays on: if the other is already black, it comes back first. Use both only when the user asks for that.",
-			M{"monitor": str("left, right, middle, top, bottom, main, both, or a number counted from the left")}, []string{"monitor"}, false),
+			M{"monitor": str("A name from list_monitors, or left, right, middle, top, bottom, main, both, all, or a number counted from the left")}, []string{"monitor"}, false),
 		tool("turn_monitor_on", "Turn monitors on", "Bring blacked-out monitors back.", M{"monitor": str("Optional: which one. Leave out for all of them")}, nil, false),
 		tool("list_apps", "List apps", "List apps and games installed on the PC.", M{"filter": str("Optional part of a name")}, nil, true),
 		tool("open_app", "Open app", "Open an installed app or game by name. If several match, returns the names to choose from.",
@@ -64,6 +65,18 @@ func callTool(c Controller, name string, a map[string]any) (string, error) {
 		return c.OpenApp(s("name"))
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
+}
+
+// newServer adds limits, so slow or oversized requests can't tie up the app.
+func newServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       20 * time.Second,
+		WriteTimeout:      90 * time.Second, // finding apps can take a while
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    32 << 10,
+	}
 }
 
 // handler serves MCP (Streamable HTTP, plain JSON replies) at the secret path only.
