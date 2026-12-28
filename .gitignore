@@ -1,0 +1,4 @@
+# The built app goes on the GitHub release, not in the repo
+*.exe
+# Private chat handoff, not for the repo
+HANDOFF.md
