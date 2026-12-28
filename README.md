@@ -38,3 +38,7 @@ x86_64-w64-mingw32-windres app.rc -O coff -o app_windows_amd64.syso
 - "Off" means a black screen, not cut power. The backlight stays on.
 - A game in exclusive fullscreen may show over the black screen.
 - The link changes on every restart. Cloudflare's free quick tunnels have no uptime guarantee.
+
+## Licence
+
+GPL-3.0. See [LICENSE](LICENSE).
